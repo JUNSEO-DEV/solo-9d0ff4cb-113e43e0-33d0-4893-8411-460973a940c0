@@ -8,7 +8,8 @@
     OFF      待恢复端口，当前断电；
     STARTING 已上电、处于启动窗口，按启动峰值计费；
     STEADY   已上电、启动结束，按稳态功率计费；
-    FAILED   启动时报故障，已断电并退出本轮。
+    FAILED   启动时报故障，已断电并退出本轮；
+    SHED     降额演练中被断电卸载，退出本轮。
 * 任一时刻所有受电端口的功率之和不得超过预算。
 
 调度策略（无回溯，多项式复杂度）
@@ -30,6 +31,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from itertools import combinations
 from typing import Optional
 
 EPS = 1e-9
@@ -219,6 +221,155 @@ class PlanResult:
     entries: list[PlanEntry] = field(default_factory=list)
     reason: Optional[dict] = None
     stalled_at: Optional[float] = None
+
+
+# ---------------------------------------------------------------------------
+# 降额（电源预算下调）决策
+#
+# 输入：新预算、可断端口名单（仅限当前正在供电的 RECOVER 端口）、
+#       必须保住的 AP 覆盖组（每组一组端口号，可重叠）。
+# 约束：
+#   1. 被断开的端口按“降额生效前”的状态计费（STARTING 按峰值、STEADY 按稳态），
+#      卸载后剩余端口当前总占用 <= 新预算；
+#   2. 每个覆盖组至少保留一台“原本在线（ONLINE）或已转稳态（STEADY）”的 AP；
+#      仍在启动（STARTING）或断电（OFF/FAILED/SHED）的端口不算提供覆盖。
+# 目标：断电端口数最少；同数量时优先少卸载功率（尽量保留更多供电），
+#       再按端口 id 字典序取确定性结果。
+# ---------------------------------------------------------------------------
+@dataclass
+class DerateResult:
+    feasible: bool
+    shed_ports: list[str] = field(default_factory=list)
+    shed_power: float = 0.0
+    required_reduction: float = 0.0
+    coverage: list[dict] = field(default_factory=list)
+    reason: Optional[dict] = None
+
+
+def provides_coverage(port: Port) -> bool:
+    """端口是否可计入覆盖保障：原先在线或已转稳态。"""
+    return port.role == "ONLINE" or port.status == "STEADY"
+
+
+def plan_derate(scn: Scenario, new_budget: float,
+                candidates: list[str],
+                groups: list[list[str]]) -> DerateResult:
+    """在当前场景状态下求最少断电端口的降额方案（不修改 scn）。
+
+    调用方需先校验候选端口均为当前正在供电的 RECOVER 端口、覆盖组端口存在。
+    """
+    pre_draw = scn.current_draw()
+    required = round6(pre_draw - new_budget)
+    cands = sorted(candidates)
+    draws = {pid: round6(scn.ports[pid].draw_at(scn.now)) for pid in cands}
+
+    qualifying: list[list[str]] = [
+        [pid for pid in group if provides_coverage(scn.ports[pid])]
+        for group in groups
+    ]
+    coverage_detail = [
+        {
+            "index": i,
+            "ports": list(group),
+            "online_or_steady": list(qualifying[i]),
+            "retained": [],
+        }
+        for i, group in enumerate(groups)
+    ]
+
+    # 覆盖组本身就没有在线/稳态 AP：无论怎么卸载都不可能满足。
+    uncovered = [i for i, q in enumerate(qualifying) if not q]
+    if uncovered:
+        detail = [coverage_detail[i] for i in uncovered]
+        return DerateResult(
+            feasible=False,
+            required_reduction=max(required, 0.0),
+            coverage=coverage_detail,
+            reason={
+                "code": "GROUP_HAS_NO_ONLINE_OR_STEADY_AP",
+                "message": (
+                    "覆盖组 "
+                    + "、".join(f"[{', '.join(coverage_detail[i]['ports'])}]"
+                                for i in uncovered)
+                    + " 中没有原本在线（ONLINE）或已转稳态（STEADY）的 AP，"
+                    "无法保证该组覆盖。"
+                ),
+                "groups": detail,
+            },
+        )
+
+    # 需要降额时，先看候选端口全部卸载是否足以释放所需功率。
+    max_shed = round6(sum(draws.values()))
+    if required > EPS and max_shed + EPS < required:
+        return DerateResult(
+            feasible=False,
+            required_reduction=required,
+            coverage=coverage_detail,
+            reason={
+                "code": "INSUFFICIENT_SHEDDABLE_POWER",
+                "message": (
+                    f"当前总占用 {pre_draw}W，新预算 {new_budget}W，需至少释放 "
+                    f"{required}W；可断端口全部卸载也只能释放 {max_shed}W，无法满足。"
+                ),
+                "current_draw": pre_draw,
+                "new_budget": new_budget,
+                "required_reduction": required,
+                "max_sheddable_power": max_shed,
+            },
+        )
+
+    # 候选端口最多 16 个，按数量从小到大枚举子集即可，最坏 2^16 次判定。
+    best: Optional[tuple[float, tuple[str, ...]]] = None
+    if required <= EPS:
+        best = (0.0, ())
+    else:
+        for k in range(len(cands) + 1):
+            level: list[tuple[float, tuple[str, ...]]] = []
+            for combo in combinations(cands, k):
+                shed_power = round6(sum(draws[pid] for pid in combo))
+                if round6(pre_draw - shed_power) > new_budget + EPS:
+                    continue
+                shed_set = set(combo)
+                # 每个覆盖组必须至少留一台在线/稳态 AP
+                if any(all(pid in shed_set for pid in q) for q in qualifying):
+                    continue
+                level.append((shed_power, combo))
+            if level:
+                # 数量最少优先；同数量时卸载功率最小（保留最多供电），再按 id 排序
+                best = min(level, key=lambda item: (item[0], item[1]))
+                break
+
+    if best is None:
+        return DerateResult(
+            feasible=False,
+            required_reduction=max(required, 0.0),
+            coverage=coverage_detail,
+            reason={
+                "code": "COVERAGE_CONFLICT",
+                "message": (
+                    f"要把总占用从 {pre_draw}W 降到新预算 {new_budget}W，"
+                    f"至少需卸载 {required}W；但任何满足功率要求的卸载组合都会使"
+                    "至少一个覆盖组失去全部原本在线或已转稳态的 AP。"
+                ),
+                "current_draw": pre_draw,
+                "new_budget": new_budget,
+                "required_reduction": required,
+                "groups": coverage_detail,
+            },
+        )
+
+    shed_power, combo = best
+    shed_set = set(combo)
+    for detail in coverage_detail:
+        detail["retained"] = [pid for pid in detail["online_or_steady"]
+                              if pid not in shed_set]
+    return DerateResult(
+        feasible=True,
+        shed_ports=list(combo),
+        shed_power=shed_power,
+        required_reduction=max(required, 0.0),
+        coverage=coverage_detail,
+    )
 
 
 # ---------------------------------------------------------------------------

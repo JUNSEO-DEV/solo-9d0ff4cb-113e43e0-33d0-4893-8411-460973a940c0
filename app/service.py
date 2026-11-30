@@ -9,13 +9,15 @@ from .scheduler import (
     Port,
     Scenario,
     build_greedy_plan,
+    plan_derate,
     round6,
 )
 
 
 class ServiceError(Exception):
-    def __init__(self, status_code: int, message: str):
+    def __init__(self, status_code: int, message: str, detail: dict | None = None):
         self.status_code = status_code
+        self.detail = detail
         super().__init__(message)
 
 
@@ -155,6 +157,117 @@ class DrillService:
         with self._lock:
             self._require_scenario()
             return self._snapshot_locked()
+
+    # ------------------------------------------------------------------ #
+    def derate(self, new_budget: float, shed_candidates: list[str],
+               coverage_groups: list[list[str]]) -> dict:
+        """电源降额：在给定可断名单中选最少端口断电，满足新预算与覆盖保障。
+
+        校验或求解失败时抛 ServiceError，场景（预算、端口状态、计划）保持原样。
+        成功时预算、断电、后续计划一起生效，并返回断电名单。
+        """
+        with self._lock:
+            self._require_scenario()
+            scn = self.scn
+            new_budget = round6(float(new_budget))
+            if new_budget <= 0:
+                raise ServiceError(422, "新供电预算必须为正数。")
+            if new_budget >= scn.budget - EPS:
+                raise ServiceError(
+                    422,
+                    f"降额预算 {new_budget}W 必须低于当前预算 {scn.budget}W；"
+                    "如需扩容请重新录入场景。",
+                )
+
+            if len(shed_candidates) > 16:
+                raise ServiceError(
+                    422,
+                    f"可断端口最多 16 个，当前提交 {len(shed_candidates)} 个。",
+                )
+            if not shed_candidates:
+                raise ServiceError(422, "可断端口名单不能为空。")
+            if len(set(shed_candidates)) != len(shed_candidates):
+                raise ServiceError(422, "可断端口名单不允许重复。")
+            for pid in shed_candidates:
+                p = scn.ports.get(pid)
+                if p is None:
+                    raise ServiceError(404, f"可断端口 {pid} 不存在。")
+                if p.role != "RECOVER":
+                    raise ServiceError(
+                        422, f"可断端口 {pid} 是原有在线端口，不在待恢复名单内。")
+                if not self._is_powered(p):
+                    raise ServiceError(
+                        422,
+                        f"可断端口 {pid} 当前状态为 {p.status}，"
+                        "仅原先列为待恢复、目前正在供电的端口可被断电。",
+                    )
+            if not coverage_groups:
+                raise ServiceError(422, "至少需要提供一组必须保住的 AP 覆盖组。")
+            for gi, group in enumerate(coverage_groups):
+                if not group:
+                    raise ServiceError(422, f"覆盖组 #{gi + 1} 不能为空。")
+                if len(set(group)) != len(group):
+                    raise ServiceError(422, f"覆盖组 #{gi + 1} 内端口号不允许重复。")
+                for pid in group:
+                    if pid not in scn.ports:
+                        raise ServiceError(
+                            404, f"覆盖组 #{gi + 1} 中的端口 {pid} 不存在。")
+
+            result = plan_derate(scn, new_budget, shed_candidates, coverage_groups)
+            pre_draw = scn.current_draw()
+            if not result.feasible:
+                raise ServiceError(
+                    409,
+                    result.reason["message"] if result.reason else "无法生成降额方案。",
+                    detail={
+                        "reason": result.reason,
+                        "current_draw": pre_draw,
+                        "budget": scn.budget,
+                    },
+                )
+
+            # ---- 全部校验通过后才落盘：预算、断电、计划一起生效 ----
+            old_budget = scn.budget
+            shed_at = scn.now
+            for pid in result.shed_ports:
+                p = scn.ports[pid]
+                p.status = "SHED"
+                p.powered_on_at = None
+                p.finish_at = None
+            scn.budget = new_budget
+            self.event_log.append({
+                "at": shed_at,
+                "event": "POWER_DERATE",
+                "detail": {
+                    "old_budget": old_budget,
+                    "new_budget": new_budget,
+                    "pre_draw": pre_draw,
+                    "shed_ports": list(result.shed_ports),
+                    "shed_power": result.shed_power,
+                    "required_reduction": result.required_reduction,
+                    "coverage": result.coverage,
+                },
+            })
+            # 卸载端口退出本轮，其余待恢复端口按新预算重排
+            self._replan_locked()
+            self._apply_due_power_ons([])
+
+            snap = self._snapshot_locked()
+            snap["derate"] = {
+                "old_budget": old_budget,
+                "new_budget": new_budget,
+                "pre_draw": pre_draw,
+                "shed_ports": list(result.shed_ports),
+                "shed_power": result.shed_power,
+                "required_reduction": result.required_reduction,
+                "coverage": result.coverage,
+            }
+            return snap
+
+    @staticmethod
+    def _is_powered(port: Port) -> bool:
+        """端口当前是否正在供电：启动中（按峰值）或已稳态（按稳态）。"""
+        return port.status in ("STARTING", "STEADY")
 
     # ------------------------------------------------------------------ #
     def _require_scenario(self) -> None:

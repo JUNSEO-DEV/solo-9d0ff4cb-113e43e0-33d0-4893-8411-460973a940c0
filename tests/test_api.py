@@ -133,5 +133,91 @@ class TestApi(unittest.TestCase):
             client.post("/clock/advance", json={"minutes": 0}).status_code, 422)
 
 
+class TestDerateApi(unittest.TestCase):
+    def setUp(self):
+        service.reset()
+        client.post("/scenario", json=DEMO_SCENARIO)
+        client.post("/clock/advance", json={"minutes": 3})  # 当前占用 370W
+
+    def test_derate_success(self):
+        r = client.post("/derate", json={
+            "new_budget": 200,
+            "shed_candidates": ["C1", "C3", "C4"],
+            "coverage_groups": [["O1"], ["C2"]],
+        })
+        self.assertEqual(r.status_code, 200)
+        body = r.json()
+        self.assertEqual(body["budget"], 200)
+        self.assertEqual(body["derate"]["shed_ports"], ["C1", "C4"])
+        status = {p["id"]: p["status"] for p in body["ports"]}
+        self.assertEqual(status["C1"], "SHED")
+        self.assertEqual(status["C4"], "SHED")
+        self.assertLessEqual(body["current_draw"], 200 + 1e-9)
+        self.assertIn("POWER_DERATE", [e["event"] for e in body["events"]])
+
+    def test_derate_rejects_non_powered_candidate(self):
+        # 4 个待恢复端口都在供电时，用未录入的端口号触发候选校验；
+        # 另在服务层测试中覆盖“已转稳态/启动中才可断”的规则。
+        r = client.post("/derate", json={
+            "new_budget": 200,
+            "shed_candidates": ["C1", "NOPE"],
+            "coverage_groups": [["O1"]],
+        })
+        self.assertEqual(r.status_code, 404)
+        self.assertIn("NOPE", r.json()["error"])
+        # 原有在线端口不能出现在可断名单里
+        r = client.post("/derate", json={
+            "new_budget": 200,
+            "shed_candidates": ["O1"],
+            "coverage_groups": [["O2"]],
+        })
+        self.assertEqual(r.status_code, 422)
+        self.assertIn("在线", r.json()["error"])
+
+    def test_derate_rejects_over_16_candidates(self):
+        r = client.post("/derate", json={
+            "new_budget": 200,
+            "shed_candidates": [f"P{i}" for i in range(17)],
+            "coverage_groups": [["O1"]],
+        })
+        self.assertEqual(r.status_code, 422)
+        self.assertIn("16", r.json()["error"])
+
+    def test_derate_requires_coverage_group(self):
+        r = client.post("/derate", json={
+            "new_budget": 200,
+            "shed_candidates": ["C1"],
+            "coverage_groups": [],
+        })
+        self.assertEqual(r.status_code, 422)
+
+    def test_derate_unknown_coverage_port_404(self):
+        r = client.post("/derate", json={
+            "new_budget": 200,
+            "shed_candidates": ["C1"],
+            "coverage_groups": [["O1", "GHOST"]],
+        })
+        self.assertEqual(r.status_code, 404)
+
+    def test_derate_unsolvable_keeps_state(self):
+        before = client.get("/state").json()
+        r = client.post("/derate", json={
+            "new_budget": 50,
+            "shed_candidates": ["C1", "C4"],
+            "coverage_groups": [["O1"]],
+        })
+        self.assertEqual(r.status_code, 409)
+        body = r.json()
+        self.assertEqual(body["detail"]["reason"]["code"],
+                         "INSUFFICIENT_SHEDDABLE_POWER")
+        after = client.get("/state").json()
+        self.assertEqual(before["budget"], after["budget"])
+        self.assertEqual(before["plan"], after["plan"])
+        self.assertEqual(
+            {p["id"]: p["status"] for p in before["ports"]},
+            {p["id"]: p["status"] for p in after["ports"]},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

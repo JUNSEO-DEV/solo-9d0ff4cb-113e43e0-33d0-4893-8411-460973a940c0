@@ -5,7 +5,13 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app.scheduler import Port, Scenario, build_greedy_plan, feasible_sequence  # noqa: E402
+from app.scheduler import (  # noqa: E402
+    Port,
+    Scenario,
+    build_greedy_plan,
+    feasible_sequence,
+    plan_derate,
+)
 from app.service import DrillService, ServiceError  # noqa: E402
 
 
@@ -270,6 +276,216 @@ class TestServiceLifecycle(unittest.TestCase):
                         p.status, p.powered_on_at, p.finish_at = (
                             "STARTING", e.power_on_at, e.finish_at)
                 self.assertLessEqual(sim.current_draw(), budget + 1e-9)
+
+
+class TestDeratePlanning(unittest.TestCase):
+    """降额求解核心：最少断电数量、覆盖保障、失败原因。"""
+
+    def _scenario(self, now=0.0):
+        # 预算 400；O1/O2 在线共 90；C1..C4 按 power_steady 指定状态
+        scn = make_scenario(400, [("O1", 60), ("O2", 30)], [
+            ("C1", 90, 4, 60), ("C2", 75, 2, 55),
+            ("C3", 105, 3, 40), ("C4", 95, 5, 30),
+        ], now=now)
+        for pid, status, on in (
+            ("C1", "STARTING", 0.0), ("C2", "STEADY", 0.0),
+            ("C3", "STEADY", 0.0), ("C4", "STARTING", 0.0),
+        ):
+            scn.ports[pid].status = status
+            scn.ports[pid].powered_on_at = on
+            scn.ports[pid].finish_at = on + scn.ports[pid].startup_duration
+        return scn
+
+    def test_picks_fewest_ports_meeting_budget(self):
+        scn = self._scenario()  # 当前占用 = 60+30+90+55+40+95 = 370
+        # 新预算 200W，需释放 170W。C1(90)+C4(95)=185 只需 2 个；C3(40)+C1(90)+C2(55)=185 需 3 个
+        r = plan_derate(scn, 200, ["C1", "C2", "C3", "C4"], [["O1"], ["C2"]])
+        self.assertTrue(r.feasible)
+        self.assertEqual(r.shed_ports, ["C1", "C4"])
+        self.assertLessEqual(370 - r.shed_power, 200 + 1e-9)
+        # 同数量下选卸载功率更小的组合：若仅 C1+C4 可行但其功率 185
+        self.assertAlmostEqual(r.shed_power, 185)
+
+    def test_tie_break_prefers_less_shed_power(self):
+        scn = make_scenario(300, [("O1", 100)], [
+            ("A", 100, 1, 100), ("B", 100, 1, 100), ("C", 100, 1, 100),
+        ])
+        for p in scn.ports.values():
+            if p.role == "RECOVER":
+                p.status = "STEADY"   # 当前占用 100+300 = 400，新预算 250 需释放 150
+        # 任意两个端口都可释放 200W；数量最少都是 2，选卸载 200W（唯一）
+        r = plan_derate(scn, 250, ["A", "B", "C"], [["O1"]])
+        self.assertTrue(r.feasible)
+        self.assertEqual(len(r.shed_ports), 2)
+        self.assertLessEqual(400 - r.shed_power, 250 + 1e-9)
+
+    def test_coverage_group_can_be_served_by_another_ap(self):
+        scn = self._scenario()
+        # 组 [C2, C3] 由 C3 覆盖；组 [C1, C2] 由 C2 覆盖 -> 可断电 C1、C4
+        r = plan_derate(scn, 250, ["C1", "C4"], [["C2", "C3"], ["C1", "C2"]])
+        self.assertTrue(r.feasible)
+        self.assertEqual(r.shed_ports, ["C1", "C4"])
+        self.assertEqual(r.coverage[0]["retained"], ["C2", "C3"])  # 两台都完好
+        self.assertEqual(r.coverage[1]["retained"], ["C2"])        # C1 被断，靠 C2
+
+    def test_group_without_online_or_steady_ap_fails(self):
+        scn = self._scenario()
+        # C4 仍是 STARTING，不算“原本在线或已转稳态”
+        r = plan_derate(scn, 300, ["C1", "C4"], [["C4"]])
+        self.assertFalse(r.feasible)
+        self.assertEqual(r.reason["code"], "GROUP_HAS_NO_ONLINE_OR_STEADY_AP")
+
+    def test_insufficient_sheddable_power(self):
+        scn = self._scenario()
+        # 新预算 50W，需释放 320W；全部候选只能释放 90+55+40+95=280W
+        r = plan_derate(scn, 50, ["C1", "C2", "C3", "C4"], [["O1"]])
+        self.assertFalse(r.feasible)
+        self.assertEqual(r.reason["code"], "INSUFFICIENT_SHEDDABLE_POWER")
+        self.assertEqual(r.reason["max_sheddable_power"], 280)
+
+    def test_coverage_conflict_when_shedding_is_the_only_way(self):
+        # 在线 O1=100；A/B 各稳态 100。新预算 150 需释放 150。
+        # 断电任一端口都只释放 100，需同时断 A+B，但组 [A] 就失去全部覆盖。
+        scn = make_scenario(300, [("O1", 100)], [("A", 100, 1, 100), ("B", 100, 1, 100)])
+        for pid in ("A", "B"):
+            scn.ports[pid].status = "STEADY"
+        r = plan_derate(scn, 150, ["A", "B"], [["A"], ["B"]])
+        self.assertFalse(r.feasible)
+        self.assertEqual(r.reason["code"], "COVERAGE_CONFLICT")
+
+    def test_no_shed_needed_when_budget_already_sufficient(self):
+        scn = self._scenario()
+        r = plan_derate(scn, 380, ["C1", "C4"], [["O1"], ["C2"]])
+        self.assertTrue(r.feasible)
+        self.assertEqual(r.shed_ports, [])
+        self.assertEqual(r.shed_power, 0)
+
+
+class TestDerateService(unittest.TestCase):
+    def setUp(self):
+        self.svc = DrillService()
+
+    def _demo(self):
+        self.svc.configure(400, [
+            {"id": "O1", "role": "ONLINE", "steady_power": 60},
+            {"id": "O2", "role": "ONLINE", "steady_power": 30},
+            {"id": "C1", "role": "RECOVER", "peak_power": 90,
+             "startup_duration": 4, "steady_power": 60},
+            {"id": "C2", "role": "RECOVER", "peak_power": 75,
+             "startup_duration": 2, "steady_power": 55},
+            {"id": "C3", "role": "RECOVER", "peak_power": 105,
+             "startup_duration": 3, "steady_power": 40},
+            {"id": "C4", "role": "RECOVER", "peak_power": 95,
+             "startup_duration": 5, "steady_power": 30},
+        ])
+        return self.svc.advance(3)   # C2/C3 稳态，C4 启动中，当前占用 370
+
+    def test_success_applies_budget_shed_and_replans(self):
+        self._demo()
+        snap = self.svc.derate(200, ["C1", "C3", "C4"], [["O1"], ["C2"]])
+        self.assertEqual(snap["budget"], 200)
+        status = {p["id"]: p["status"] for p in snap["ports"]}
+        self.assertEqual(status["C1"], "SHED")
+        self.assertEqual(status["C4"], "SHED")
+        self.assertEqual(status["C2"], "STEADY")
+        self.assertEqual(snap["derate"]["shed_ports"], ["C1", "C4"])
+        self.assertEqual(snap["derate"]["old_budget"], 400)
+        self.assertLessEqual(snap["current_draw"], 200 + 1e-9)
+        # 断电端口退出本轮，不再出现在计划中
+        planned = [e["port_id"] for e in snap["plan"]["power_on_schedule"]]
+        self.assertNotIn("C1", planned)
+        self.assertNotIn("C4", planned)
+        # 事件日志记录了降额动作
+        self.assertIn("POWER_DERATE", [e["event"] for e in snap["events"]])
+
+    def test_off_port_not_accepted_as_shed_candidate(self):
+        # 另建场景，让 C4 在降额时仍为 OFF（尚未安排上电）
+        self.svc.configure(400, [
+            {"id": "O1", "role": "ONLINE", "steady_power": 60},
+            {"id": "C1", "role": "RECOVER", "peak_power": 90,
+             "startup_duration": 4, "steady_power": 60},
+            {"id": "C2", "role": "RECOVER", "peak_power": 75,
+             "startup_duration": 2, "steady_power": 55},
+            {"id": "C3", "role": "RECOVER", "peak_power": 105,
+             "startup_duration": 3, "steady_power": 40},
+            {"id": "C4", "role": "RECOVER", "peak_power": 95,
+             "startup_duration": 5, "steady_power": 30},
+        ])
+        with self.assertRaises(ServiceError) as cm:
+            self.svc.derate(200, ["C1", "C4"], [["O1"]])
+        self.assertEqual(cm.exception.status_code, 422)
+        self.assertIn("C4", str(cm.exception))
+
+    def test_online_port_not_accepted(self):
+        self._demo()
+        with self.assertRaises(ServiceError) as cm:
+            self.svc.derate(200, ["O1"], [["O1"]])
+        self.assertEqual(cm.exception.status_code, 422)
+
+    def test_unknown_port_returns_404(self):
+        self._demo()
+        with self.assertRaises(ServiceError) as cm:
+            self.svc.derate(200, ["NOPE"], [["O1"]])
+        self.assertEqual(cm.exception.status_code, 404)
+        with self.assertRaises(ServiceError) as cm:
+            self.svc.derate(200, ["C1"], [["O1", "NOPE"]])
+        self.assertEqual(cm.exception.status_code, 404)
+
+    def test_too_many_candidates_rejected(self):
+        self._demo()
+        with self.assertRaises(ServiceError) as cm:
+            self.svc.derate(200, [f"X{i}" for i in range(17)], [["O1"]])
+        self.assertEqual(cm.exception.status_code, 422)
+
+    def test_budget_must_be_lower(self):
+        self._demo()
+        with self.assertRaises(ServiceError) as cm:
+            self.svc.derate(500, ["C1"], [["O1"]])
+        self.assertEqual(cm.exception.status_code, 422)
+
+    def test_failure_keeps_state_untouched(self):
+        self._demo()
+        before = self.svc.snapshot()
+        with self.assertRaises(ServiceError) as cm:
+            # 新预算过低，可断端口释放的功率不够
+            self.svc.derate(50, ["C1", "C4"], [["O1"]])
+        self.assertEqual(cm.exception.status_code, 409)
+        self.assertEqual(cm.exception.detail["reason"]["code"],
+                         "INSUFFICIENT_SHEDDABLE_POWER")
+        after = self.svc.snapshot()
+        self.assertEqual(before["budget"], after["budget"])
+        self.assertEqual(
+            {p["id"]: p["status"] for p in before["ports"]},
+            {p["id"]: p["status"] for p in after["ports"]},
+        )
+        self.assertEqual(before["plan"], after["plan"])
+        self.assertEqual(before["clock"], after["clock"])
+
+    def test_remaining_off_ports_replanned_under_new_budget(self):
+        # 预算 400：t=0 C1/C2/C3 启动，C4 因错峰保持 OFF。
+        self.svc.configure(400, [
+            {"id": "O1", "role": "ONLINE", "steady_power": 60},
+            {"id": "C1", "role": "RECOVER", "peak_power": 90,
+             "startup_duration": 4, "steady_power": 60},
+            {"id": "C2", "role": "RECOVER", "peak_power": 75,
+             "startup_duration": 2, "steady_power": 55},
+            {"id": "C3", "role": "RECOVER", "peak_power": 105,
+             "startup_duration": 3, "steady_power": 40},
+            {"id": "C4", "role": "RECOVER", "peak_power": 95,
+             "startup_duration": 5, "steady_power": 30},
+        ])
+        snap = self.svc.advance(2)   # t=2：C2 稳态，C4 仍 OFF
+        self.assertEqual({p["id"]: p["status"] for p in snap["ports"]}["C4"], "OFF")
+        snap = self.svc.derate(300, ["C1", "C3"], [["O1"], ["C2"]])
+        self.assertEqual(snap["budget"], 300)
+        self.assertEqual(snap["derate"]["shed_ports"], ["C1"])  # 少卸功率即可达标
+        # C4 未断电，仍退出本轮排队，按新预算重排到 C3 转稳态后上电
+        self.assertEqual({p["id"]: p["status"] for p in snap["ports"]}["C4"], "OFF")
+        planned = {e["port_id"]: e["power_on_at"]
+                   for e in snap["plan"]["power_on_schedule"]}
+        self.assertIn("C4", planned)
+        self.assertTrue(snap["plan"]["feasible"])
+        self.assertLessEqual(snap["current_draw"], 300 + 1e-9)
 
 
 if __name__ == "__main__":
